@@ -132,11 +132,21 @@ function buildEquipment(req) {
   }
   return [...map].map(([name, quantity]) => ({ name, quantity }));
 }
+// Patients are looked up in the shared registry first, then in this app's own older patient records (so earlier cases keep their names).
+async function patientsByIds(ids) {
+  const q = { _id: { $in: ids } }, reg = await C.patients.find(q).toArray(), seen = new Set(reg.map(p => String(p._id)));
+  const old = C.legacyPatients ? (await C.legacyPatients.find(q).toArray()).filter(p => !seen.has(String(p._id))) : [];
+  return [...reg, ...old];
+}
+async function allPatients() {
+  const reg = await C.patients.find().toArray(), seen = new Set(reg.map(p => String(p._id)));
+  return [...reg, ...(C.legacyPatients ? (await C.legacyPatients.find().toArray()).filter(p => !seen.has(String(p._id))) : [])];
+}
 async function views(list) {
   const cases = new Map((await C.cases.find({ _id: { $in: [...new Set(list.map(s => String(s.caseId)))].map(x => new ObjectId(x)) } }).toArray()).map(c => [String(c._id), c]));
   const rooms = new Map((await C.rooms.find().toArray()).map(r => [String(r._id), r]));
   const pids = [...new Set([...cases.values()].map(c => String(c.patientId)))].filter(x => /^[0-9a-f]{24}$/.test(x)).map(x => new ObjectId(x));
-  const pats = new Map((await C.patients.find({ _id: { $in: pids } }).toArray()).map(p => [String(p._id), p]));
+  const pats = new Map((await patientsByIds(pids)).map(p => [String(p._id), p]));
   return list.sort((a, b) => a.scheduledDate - b.scheduledDate || a.startTime.localeCompare(b.startTime)).map(s => {
     const c = cases.get(String(s.caseId)) || {}, r = rooms.get(String(s.roomId)) || {}, pt = pats.get(String(c.patientId)) || {};
     return {
@@ -213,10 +223,16 @@ async function newPatient(p, createdBy) {
   const ins = await C.patients.insertOne(doc); return { ...doc, _id: ins.insertedId };
 }
 get('/api/patients', async (req, res) => {
-  need(req); const [pl, cl] = await Promise.all([C.patients.find().sort({ fullName: 1 }).toArray(), C.cases.find().toArray()]);
+  need(req);
+  const [pl, cl, sl, rl] = await Promise.all([C.patients.find().sort({ fullName: 1 }).toArray(), C.cases.find().toArray(),
+    C.sched.find({ status: { $ne: 'Cancelled' } }).sort({ scheduledDate: 1 }).toArray(), C.rooms.find().toArray()]);
+  const rooms = new Map(rl.map(r => [String(r._id), r.roomCode])), caseOf = new Map(cl.map(c => [String(c._id), c]));
   res.json(pl.map(p => ({ id: String(p._id), patientCode: p.patientCode, fullName: p.fullName, firstName: p.firstName, lastName: p.lastName, initials: p.initials, age: p.age, sex: p.sex, contactNumber: p.contactNumber,
-    cases: cl.filter(c => String(c.patientId) === String(p._id)).map(c => ({ caseRef: c.caseRef, procedureName: c.procedureName, urgency: c.urgency })) })));
+    cases: cl.filter(c => String(c.patientId) === String(p._id)).map(c => ({ caseRef: c.caseRef, procedureName: c.procedureName, urgency: c.urgency })),
+    schedules: sl.filter(x => { const c = caseOf.get(String(x.caseId)); return c && String(c.patientId) === String(p._id); })
+      .map(x => ({ date: dstr(x.scheduledDate), startTime: x.startTime, room: rooms.get(String(x.roomId)) || null, status: x.status, caseRef: caseOf.get(String(x.caseId)).caseRef })) })));
 });
+get('/api/patients/source', async (req, res) => { need(req); res.json({ readOnly: !!CFG.PATIENTS_DB, source: CFG.PATIENTS_DB ? `${CFG.PATIENTS_DB}.${CFG.PATIENTS_COLLECTION}` : 'local' }); });
 post('/api/patients', async (req, res) => {
   const u = need(req, 'Scheduler', 'Administrator'), r = req.body || {};
   if (blank(r.firstName) || blank(r.lastName)) fail(400, 'First name and last name are required.');
@@ -242,7 +258,7 @@ post('/api/cases', async (req, res) => {
 });
 get('/api/cases', async (req, res) => {
   need(req); const l = await C.cases.find().sort({ createdAt: -1 }).limit(200).toArray();
-  const pats = new Map((await C.patients.find().toArray()).map(p => [String(p._id), p]));
+  const pats = new Map((await allPatients()).map(p => [String(p._id), p]));
   res.json(l.map(x => { const p = pats.get(String(x.patientId)) || {}; return { id: String(x._id), caseRef: x.caseRef, patientId: x.patientId ? String(x.patientId) : null, patientName: p.fullName, patientCode: p.patientCode, patientAlias: x.patientAlias, age: x.age, procedureName: x.procedureName, diagnosis: x.diagnosis, urgency: x.urgency, createdAt: x.createdAt }; }));
 });
 
@@ -449,7 +465,7 @@ async function connectWithRetry() { // keeps trying, so the server can be starte
     const client = await connectWithRetry(); db = client.db(DBN);
     const col = n => db.collection(PREFIX + n);
     Object.assign(C, { users: col('users'), rooms: col('operating_rooms'), avail: col('room_availability'),
-      patients: CFG.PATIENTS_DB ? labPatients(client.db(CFG.PATIENTS_DB).collection(CFG.PATIENTS_COLLECTION)) : col('patients'), cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
+      patients: CFG.PATIENTS_DB ? labPatients(client.db(CFG.PATIENTS_DB).collection(CFG.PATIENTS_COLLECTION)) : col('patients'), legacyPatients: CFG.PATIENTS_DB ? col('patients') : null, cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
     // Indexes: on a shared database another subsystem may already own an index with a different definition. Warn, do not crash.
     const idx = [[C.users, { username: 1 }, { unique: true }], [C.rooms, { roomCode: 1 }, { unique: true }], [C.avail, { roomId: 1, date: 1 }, {}],
       [C.cases, { caseRef: 1 }, { unique: true }], [C.patients, { patientCode: 1 }, { unique: true }], [C.sched, { scheduleCode: 1 }, { unique: true }],

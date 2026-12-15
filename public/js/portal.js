@@ -61,13 +61,17 @@ async function tabRooms(el){
 
 // ------------ Patients ------------
 async function tabPatients(el){
-  S.patients=await api('/api/patients').catch(()=>S.patients);
-  el.innerHTML=(canEdit()?`<div class="box"><h3>Register patient</h3><form id="pf" class="g2"><div><label>First name *</label><input type="text" name="firstName"></div><div><label>Last name *</label><input type="text" name="lastName"></div>
+  const [pl,src]=await Promise.all([api('/api/patients').catch(()=>S.patients),api('/api/patients/source').catch(()=>({readOnly:false}))]);S.patients=pl;
+  const form=`<div class="box"><h3>Register patient</h3><form id="pf" class="g2"><div><label>First name *</label><input type="text" name="firstName"></div><div><label>Last name *</label><input type="text" name="lastName"></div>
   <div><label>Age</label><input type="number" name="age" min="0" max="120"></div><div><label>Sex</label><select name="sex"><option value="">—</option><option>Male</option><option>Female</option></select></div><div><label>Contact number</label><input type="text" name="contactNumber"></div>
-  <div class="full"><button class="btn">Save patient</button></div></form><div id="pm"></div></div>`:'')+'<div class="box"><h3>Patient records <input type="text" id="ps" placeholder="Search name, ID or initials" style="max-width:280px"></h3><div class="tw" id="pt"></div></div>';
+  <div class="full"><button class="btn">Save patient</button></div></form><div id="pm"></div></div>`;
+  const note=`<div class="box"><h3>Patient registry <button class="btn sm ghost" id="rf">Refresh list</button></h3><p class="muted">Patients are registered in the MediLink patient system and appear here automatically. Click <b>Schedule</b> next to a patient to book a procedure.</p></div>`;
+  el.innerHTML=(src.readOnly?note:canEdit()?form:'')+'<div class="box"><h3>Patient records <input type="text" id="ps" placeholder="Search name, ID or initials" style="max-width:280px"></h3><div class="tw" id="pt"></div></div>';
   const draw=()=>{const q=($('#ps',el).value||'').toLowerCase();const l=S.patients.filter(p=>[p.fullName,p.patientCode,p.initials].join(' ').toLowerCase().includes(q));
-    $('#pt',el).innerHTML=`<table><tr><th>Patient ID</th><th>Full name</th><th>Initials</th><th>Age</th><th>Sex</th><th>Contact</th><th>Linked cases</th></tr>${l.map(p=>`<tr><td><b>${esc(p.patientCode)}</b></td><td>${esc(p.fullName)}</td><td>${esc(p.initials)}</td><td>${p.age??''}</td><td>${esc(p.sex||'')}</td><td>${esc(p.contactNumber||'')}</td><td>${p.cases.map(c=>`<span class="b" title="${esc(c.procedureName)}">${esc(c.caseRef)}</span> `).join('')||'<small>None</small>'}</td></tr>`).join('')||'<tr><td colspan=7 class="muted">No patients found.</td></tr>'}</table>`};
-  draw();$('#ps',el).oninput=draw;
+    $('#pt',el).innerHTML=`<table><tr><th>Patient ID</th><th>Full name</th><th>Initials</th><th>Age</th><th>Sex</th><th>Contact</th><th>Cases</th><th>Scheduled procedures</th>${canEdit()?'<th></th>':''}</tr>${l.map(p=>`<tr><td><b>${esc(p.patientCode)}</b></td><td>${esc(p.fullName)}</td><td>${esc(p.initials)}</td><td>${p.age??''}</td><td>${esc(p.sex||'')}</td><td>${esc(p.contactNumber||'')}</td><td>${(p.cases||[]).map(c=>`<span class="b" title="${esc(c.procedureName)}">${esc(c.caseRef)}</span> `).join('')||'<small>None</small>'}</td><td>${(p.schedules||[]).map(s=>`<span class="b" style="cursor:pointer" data-go="${s.date}" title="Open ${s.date} on the Surgical Schedule">${s.date} ${s.startTime} · ${esc(s.room||'')} · ${esc(s.status)}</span> `).join('')||'<small>None</small>'}</td>${canEdit()?`<td><button class="btn sm" data-sch="${p.id}">Schedule</button></td>`:''}</tr>`).join('')||'<tr><td colspan=9 class="muted">No patients found.</td></tr>'}</table>`;
+    $$('[data-go]',el).forEach(b=>b.onclick=()=>{S.date=b.dataset.go;window.openTab('sch')});
+    $$('[data-sch]',el).forEach(b=>b.onclick=()=>{S.pick=b.dataset.sch;window.openTab('new')})};
+  draw();$('#ps',el).oninput=draw;const rf=$('#rf',el);if(rf)rf.onclick=()=>window.openTab('pat');
   const f=$('#pf',el);if(f)f.onsubmit=async e=>{e.preventDefault();const b=Object.fromEntries(new FormData(f));b.age=b.age===''?null:+b.age;
     try{const r=await post('/api/patients',b);$('#pm',el).innerHTML=`<div class="msg ok">${esc(r.message)}</div>`;f.reset();S.patients=await api('/api/patients');draw()}catch(x){$('#pm',el).innerHTML=`<div class="msg bad">${esc(x.message)}</div>`}}}
 
@@ -85,19 +89,33 @@ async function tabCases(el){
 
 // ------------ Schedule a procedure ------------
 async function tabNew(el){
-  S.cases=await api('/api/cases').catch(()=>S.cases);const so=r=>`<option value="">— none —</option>`+S.staff.map(s=>`<option value="${s.id}">${esc(s.fullName)}</option>`).join('');
+  [S.cases,S.patients]=await Promise.all([api('/api/cases'),api('/api/patients')]).catch(()=>[S.cases,S.patients]);
+  const so=r=>`<option value="">— none —</option>`+S.staff.map(s=>`<option value="${s.id}">${esc(s.fullName)}</option>`).join('');
+  const pick=S.pick;S.pick=null;const newRef=()=>'CASE-'+S.date.slice(0,4)+'-'+(Math.floor(Math.random()*9000)+1000);
   el.innerHTML=`<div class="box"><h3>Schedule a procedure</h3><form id="sf" class="g2">
-  <div><label>Case *</label><select name="caseRef">${S.cases.map(c=>`<option value="${esc(c.caseRef)}">${esc(c.caseRef)} – ${esc(c.patientName||c.patientAlias)} – ${esc(c.procedureName)}</option>`).join('')||'<option value="">Register a case first</option>'}</select></div>
+  <div><label>Patient *</label><select name="patientId" id="pp">${S.patients.map(p=>`<option value="${p.id}" ${p.id===pick?'selected':''}>${esc(p.fullName)} · ${esc(p.patientCode)}</option>`).join('')||'<option value="">No patients found</option>'}</select></div>
+  <div><label>Case *</label><select name="caseRef" id="pc"></select></div>
+  <div class="full g2" id="nc"><div><label>Procedure *</label><input type="text" name="procedureName" placeholder="Laparoscopic cholecystectomy"></div><div><label>Case reference</label><input type="text" name="newCaseRef" value="${newRef()}"></div></div>
   <div><label>Room *</label><select name="roomId">${S.rooms.map(r=>`<option value="${r.roomCode}">${r.roomCode} – ${esc(r.specialty||'')} (${esc(r.status)})</option>`).join('')}</select></div>
   <div><label>Date *</label><input type="date" name="date" value="${S.date}"></div><div><label>Start time *</label><input type="time" name="startTime" value="08:00"></div>
   <div><label>Duration (minutes) *</label><input type="number" name="durationMinutes" value="90" min="15" max="720"></div><div><label>Priority</label><select name="priority"><option>Elective</option><option>Urgent</option><option>Emergency</option></select></div>
   <div><label>Surgeon</label><select name="m_Surgeon">${so()}</select></div><div><label>Anesthesia staff</label><select name="m_Anesthesiologist">${so()}</select></div><div><label>Nurse</label><select name="m_Nurse">${so()}</select></div>
   <div class="full"><label>Required equipment</label><div class="g2">${S.equip.map((q,i)=>`<label style="font-weight:500"><input type="checkbox" data-eq="${esc(q.name)}"> ${esc(q.name)} <small>(${q.total} available)</small> <input type="number" min="1" max="${q.total}" value="1" style="width:64px;display:inline-block;padding:4px 8px" data-q="${i}"></label>`).join('')}</div></div>
   <div class="full"><button class="btn">Save schedule</button></div></form><div id="sm"></div></div>`;
-  const f=$('#sf',el);f.onsubmit=async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(f));
+  const f=$('#sf',el),toggle=()=>{$('#nc',el).style.display=$('#pc',el).value==='__new'?'':'none'};
+  const fillCases=sel=>{const pid=$('#pp',el).value,own=S.cases.filter(c=>c.patientId===pid);
+    $('#pc',el).innerHTML=own.map(c=>`<option value="${esc(c.caseRef)}">${esc(c.caseRef)} – ${esc(c.procedureName)}</option>`).join('')+'<option value="__new">➕ New case for this patient</option>';
+    if(sel&&own.some(c=>c.caseRef===sel))$('#pc',el).value=sel;toggle()};
+  $('#pp',el).onchange=()=>fillCases();$('#pc',el).onchange=toggle;fillCases();
+  f.onsubmit=async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(f));let caseRef=v.caseRef,created=false;
     const team=['Surgeon','Anesthesiologist','Nurse'].filter(r=>v['m_'+r]).map(r=>({userId:v['m_'+r],role:r}));
     const equipment=$$('[data-eq]',f).filter(c=>c.checked).map(c=>({name:c.dataset.eq,quantity:+c.parentElement.querySelector('[data-q]').value}));
-    try{const r=await post('/api/schedules',{caseRef:v.caseRef,roomId:v.roomId,date:v.date,startTime:v.startTime,durationMinutes:+v.durationMinutes,priority:v.priority,teamMembers:team,equipment});
-      $('#sm',el).innerHTML=`<div class="msg ok">${esc(r.message)} (${r.scheduleId} · ${r.room} · ${r.status})</div>`;S.date=v.date;toast('Schedule saved')}
-    catch(x){$('#sm',el).innerHTML=`<div class="msg bad">${x.status===409?'⚠ Scheduling conflict: ':''}${esc(x.message)}</div>`}}}
+    try{
+      if(!v.patientId)throw new Error('Select a patient.');
+      if(caseRef==='__new'){const c=await post('/api/cases',{caseRef:v.newCaseRef,patientId:v.patientId,procedureName:v.procedureName,urgency:v.priority});caseRef=c.caseRef;created=true;S.cases=await api('/api/cases')}
+      const r=await post('/api/schedules',{caseRef,roomId:v.roomId,date:v.date,startTime:v.startTime,durationMinutes:+v.durationMinutes,priority:v.priority,teamMembers:team,equipment});
+      $('#sm',el).innerHTML=`<div class="msg ok">${esc(r.message)} (${r.scheduleId} · ${r.room} · ${r.status})</div><button type="button" class="btn ghost" id="vs" style="margin-top:8px">View on Surgical Schedule</button>`;
+      S.date=v.date;toast('Schedule saved');$('#vs',el).onclick=()=>window.openTab('sch');fillCases(caseRef)}
+    catch(x){if(created){S.cases=await api('/api/cases').catch(()=>S.cases);fillCases(caseRef)}
+      $('#sm',el).innerHTML=`<div class="msg bad">${x.status===409?'⚠ Scheduling conflict: ':''}${esc(x.message)}${created?'<br><small>The case was saved; fix the details and press Save schedule again.</small>':''}</div>`}}}
 })();
