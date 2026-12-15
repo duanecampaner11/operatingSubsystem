@@ -4,6 +4,7 @@ const { MongoClient, ObjectId } = require('mongodb');
 
 const os = require('os');
 const CFG = require('./config');
+const { labPatients, READ_ONLY: PATIENTS_READ_ONLY } = require('./labPatients');
 const { PORT, HOST, MONGO_URI: URI, MONGO_DB: DBN, PREFIX } = CFG;
 
 class ApiError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
@@ -205,6 +206,7 @@ get('/api/staff', async (req, res) => {
 // ---- patients ----
 const initKey = s => String(s || '').replace(/[^A-Za-z]/g, '').toUpperCase();
 async function newPatient(p, createdBy) {
+  if (CFG.PATIENTS_DB) fail(403, PATIENTS_READ_ONLY); // patients come from the shared registry
   const first = p.firstName.trim(), last = p.lastName.trim(), n = (await C.patients.countDocuments()) + 1;
   const doc = { patientCode: `PAT-${String(n).padStart(4, '0')}`, firstName: first, lastName: last, fullName: `${first} ${last}`,
     initials: `${first[0].toUpperCase()}.${last[0].toUpperCase()}.`, age: p.age ?? null, sex: p.sex || null, contactNumber: p.contactNumber || null, createdBy: createdBy || null, createdAt: new Date() };
@@ -415,6 +417,7 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
 const SEED_PATIENTS = { JD: ['Juan', 'Dela Cruz', 'Male', '0917-123-0001'], MS: ['Mario', 'Santiago', 'Male', '0917-123-0002'], AR: ['Ana', 'Ramirez', 'Female', '0917-123-0003'],
   LC: ['Luz', 'Castillo', 'Female', '0917-123-0004'], PT: ['Pedro', 'Tolentino', 'Male', '0917-123-0005'] };
 async function linkCases() {
+  if (CFG.PATIENTS_DB) return; // legacy initials-only cases are only auto-linked to this app's own patients
   for (const c of await C.cases.find({ patientId: { $exists: false } }).toArray()) {
     const key = initKey(c.patientAlias); let p = (await C.patients.find().toArray()).find(x => initKey(x.initials) === key);
     if (!p) { const s = SEED_PATIENTS[key] || [key[0] || 'Unknown', key.slice(1) || 'Patient', null, null]; p = await newPatient({ firstName: s[0], lastName: s[1], age: c.age, sex: s[2], contactNumber: s[3] }, null); }
@@ -446,7 +449,7 @@ async function connectWithRetry() { // keeps trying, so the server can be starte
     const client = await connectWithRetry(); db = client.db(DBN);
     const col = n => db.collection(PREFIX + n);
     Object.assign(C, { users: col('users'), rooms: col('operating_rooms'), avail: col('room_availability'),
-      patients: col('patients'), cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
+      patients: CFG.PATIENTS_DB ? labPatients(client.db(CFG.PATIENTS_DB).collection(CFG.PATIENTS_COLLECTION)) : col('patients'), cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
     // Indexes: on a shared database another subsystem may already own an index with a different definition. Warn, do not crash.
     const idx = [[C.users, { username: 1 }, { unique: true }], [C.rooms, { roomCode: 1 }, { unique: true }], [C.avail, { roomId: 1, date: 1 }, {}],
       [C.cases, { caseRef: 1 }, { unique: true }], [C.patients, { patientCode: 1 }, { unique: true }], [C.sched, { scheduleCode: 1 }, { unique: true }],

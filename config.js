@@ -26,6 +26,9 @@ module.exports = {
   HOST: e.HOST || '0.0.0.0',                       // 0.0.0.0 = reachable from other devices on the LAN
   MONGO_URI: e.OR_MONGO_URI || atlasUri || 'mongodb://127.0.0.1:27017',
   MONGO_DB: e.OR_MONGO_DB || 'or_scheduling',      // put the SHARED database name here
+  // Optional: read patients from a shared registry instead of this app's own patients collection (read-only)
+  PATIENTS_DB: e.OR_PATIENTS_DB || '',                       // e.g. medilink_lab_dev
+  PATIENTS_COLLECTION: e.OR_PATIENTS_COLLECTION || 'patients',
   PREFIX: e.OR_COLLECTION_PREFIX || '',            // e.g. "or_" -> or_users, or_patients ...
   ADMIN_USERNAME: e.ADMIN_USERNAME || 'admin',
   ADMIN_PASSWORD: e.ADMIN_PASSWORD || 'Admin@123',
