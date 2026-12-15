@@ -19,30 +19,34 @@ async function api(path,opt={}){
 const post=(p,b)=>api(p,{method:'POST',body:JSON.stringify(b)}),put=(p,b)=>api(p,{method:'PUT',body:JSON.stringify(b)});
 
 function renderLogin(root,{adminOnly=false,onLogin}){
+  const other=adminOnly?{href:'employee.html',label:'Employee Login',icon:'team'}:{href:'admin.html',label:'Administrator Login',icon:'shield'};
   root.innerHTML=`<div class="auth"><section class="hero"><span class="pill">Asian Development Foundation College</span>
   <h1>SurgiSchedule <em>OR</em></h1><h2>${adminOnly?'Administrator Console — Schedules, Reports & Audit Trail':'Operating Room &amp; Surgical Scheduling System'}</h2>
   <p class="tag"><b>Better scheduling. Safer surgeries.</b><br>Manage room availability, surgical cases, teams and equipment all in one place.</p>
   <div class="tiles"><div class="tile">${ic('room',34)}Room<br>Availability</div><div class="tile">${ic('cal',34)}Procedure<br>Scheduling</div><div class="tile">${ic('team',34)}Team &amp;<br>Equipment</div><div class="tile">${ic('chart',34)}Reports &amp;<br>Audit Trail</div></div>
   <p class="sub">Subsystem of the Integrated Hospital Information System · integrates with MedRecords HIS (patients) and MediAdmit (admissions)</p></section>
-  <section class="panel"><form class="card" id="lf" autocomplete="off"><div class="logo">${ic('heart',64)}</div><h3>SurgiSchedule OR</h3><p class="lead">${adminOnly?'Administrator sign-in':'Access for Better Scheduling'}</p>
+  <section class="panel"><form class="card" id="lf" autocomplete="off"><div class="logo">${ic('heart',64)}</div><h3>SurgiSchedule OR</h3><p class="lead">${adminOnly?'Administrator sign-in':'Employee sign-in'}</p>
   <div class="pulse">${ic('pulse',26)}</div>
   <div class="field">${ic('user')}<input id="u" placeholder="Employee ID or Username" required></div>
   <div class="field">${ic('lock')}<input id="p" type="password" placeholder="Password" required><button type="button" class="show" id="sh">Show</button></div>
   <div class="row"><label style="margin:0;font-weight:400"><input type="checkbox" id="rm"> Remember me</label><a id="fg">Forgot password?</a></div>
   <div class="err" id="er"></div><button class="btn big" id="go">${ic('logout',22)} Sign In</button>
   <div class="or">or</div><button type="button" class="btn out" id="ca">${ic('shield',18)} Contact Administrator</button>
+  <button type="button" class="btn out" id="sw" style="margin-top:10px">${ic(other.icon,18)} ${other.label}</button>
   <div class="notice">🔒 Access is restricted to authorized hospital personnel. All sign-ins are recorded in the Audit Trail.</div>
   <div class="stat"><i class="dot" id="dot"></i><span id="st">Checking server…</span></div></form></section></div>`;
   $('#sh').onclick=()=>{const p=$('#p');p.type=p.type==='password'?'text':'password';$('#sh').textContent=p.type==='password'?'Show':'Hide'};
+    $('#sw').onclick=()=>{location.href=other.href};
     $('#ca').onclick=$('#fg').onclick=()=>toast('Please contact the system administrator to create or reset your account.','ok');
   api('/api/health').then(h=>{$('#dot').className='dot '+(h.databaseConnected?'on':'off');$('#st').textContent=h.databaseConnected?'Server online · Database connected':'Server online · Database unavailable'}).catch(()=>{$('#dot').className='dot off';$('#st').textContent='Server unreachable'});
   $('#lf').onsubmit=async e=>{e.preventDefault();$('#er').textContent='';$('#go').disabled=true;
     try{const r=await post('/api/auth/login',{username:$('#u').value,password:$('#p').value});
-      if(adminOnly&&r.role!=='Administrator')throw new Error('Administrator access is required for this page.');
+      if(adminOnly&&r.role!=='Administrator')throw new Error('Administrator access is required for this page. Employees should use the Employee Login.');
+      if(!adminOnly&&r.role==='Administrator')throw new Error('Administrator accounts must sign in through the Administrator Login.');
       Session.set(r);onLogin(r)}catch(x){$('#er').textContent=x.message}finally{$('#go').disabled=false}}}
 
 function renderShell(root,{subtitle,user,tabs}){
-  root.innerHTML=`<header class="top"><div class="brand"><span class="logo">${ic('heart',34)}</span><div>SurgiSchedule OR<small>${subtitle}</small></div></div><div class="who"><span>${esc(user.fullName)} · ${esc(user.role)}</span><button class="btn sm" id="lo">Sign out</button></div></header>
+  root.innerHTML=`<header class="top"><div class="brand"><span class="logo">${ic('heart',34)}</span><div>SurgiSchedule OR<small>${subtitle}</small></div></div><div class="who"><span>${esc(user.fullName)} · ${esc(user.roleTitle||user.role)}</span><button class="btn sm" id="lo">Sign out</button></div></header>
   <nav class="tabs">${tabs.map(t=>`<button data-id="${t.id}">${ic(t.icon,18)}${t.label}</button>`).join('')}</nav><main id="view"></main>`;
   $('#lo').onclick=()=>{Session.clear();location.reload()};
   const open=id=>{$$('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.id===id));const t=tabs.find(x=>x.id===id);const v=$('#view');v.innerHTML='';clearInterval(window._poll);t.render(v)};

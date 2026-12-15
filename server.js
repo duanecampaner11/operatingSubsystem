@@ -1,51 +1,50 @@
 'use strict';
-process.on('uncaughtException', (err) => {
-  console.error('UNCAUGHT EXCEPTION:', err);
-  process.exit(1);
-});
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('UNHANDLED REJECTION:', reason);
-  process.exit(1);
-});
-
 const express = require('express'), path = require('path'), crypto = require('crypto');
 const { MongoClient, ObjectId } = require('mongodb');
-require('dns').setServers(['8.8.8.8', '1.1.1.1']);
 
-const PORT = process.env.PORT || 5050;
-const URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
-const DBN = process.env.MONGODB_DB_NAME || 'medilink_lab_dev';
-
-let db;
-const C = {};
+const os = require('os');
+const CFG = require('./config');
+const { PORT, HOST, MONGO_URI: URI, MONGO_DB: DBN, PREFIX } = CFG;
 
 class ApiError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 const fail = (c, m) => { throw new ApiError(c, m); };
+const C = {}; // collections
 
 // ---------------- constants & helpers ----------------
 const PRI = ['Elective', 'Urgent', 'Emergency'], TROLES = ['Surgeon', 'Anesthesiologist', 'Nurse'], ATYPES = ['Available', 'Maintenance', 'Blocked'];
-const OPEN_FROM = 7 * 60, OPEN_TO = 19 * 60; 
+const BUILTIN_ROLES = ['Administrator', 'Scheduler', 'SurgicalStaff'], ACCESS_LEVELS = ['Scheduler', 'SurgicalStaff']; // custom roles inherit one of ACCESS_LEVELS
+const RESERVED_ROLE_NAMES = ['administrator', 'scheduler', 'surgicalstaff', 'surgical staff'];
+const OPEN_FROM = 7 * 60, OPEN_TO = 19 * 60; // default OR hours 07:00-19:00
 const INV = { 'C-Arm Imaging': 1, 'Laparoscopic Tower': 2, 'Anesthesia Machine': 3, 'Surgical Microscope': 1, 'Electrosurgical Unit': 3, 'Defibrillator': 2 };
 const validTime = t => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
 const mins = t => { const [h, m] = t.split(':'); return +h * 60 + +m; };
 const fmt = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
 const ov = (a1, a2, b1, b2) => a1 < b2 && b1 < a2;
-const todayStr = () => new Date().toISOString().slice(0, 10);
+const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }; // server's LOCAL date
 const dstr = d => d.toISOString().slice(0, 10);
 const pDate = d => { if (!/^\d{4}-\d{2}-\d{2}$/.test(d || '') || isNaN(new Date(d + 'T00:00:00Z'))) fail(400, 'A valid date (yyyy-MM-dd) is required.'); return new Date(d + 'T00:00:00Z'); };
 const oid = s => { try { const o = new ObjectId(String(s)); return o.toString() === String(s) ? o : null; } catch { return null; } };
 const blank = s => typeof s !== 'string' || !s.trim();
 const wrap = fn => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
 
+// Turns a role picked in the UI into { role, roleTitle }.
+// role = what the person may DO (Administrator / Scheduler / SurgicalStaff); roleTitle = custom display name (null for built-in roles).
+async function resolveRole(name) {
+  if (BUILTIN_ROLES.includes(name)) return { role: name, roleTitle: null };
+  const cr = typeof name === 'string' && name.trim() ? await C.roles.findOne({ nameKey: name.trim().toLowerCase() }) : null;
+  if (!cr) fail(400, 'Unknown role. Pick a role from the list, or create it first with "Add role".');
+  return { role: cr.accessLevel, roleTitle: cr.name };
+}
+
 // ---------------- auth ----------------
-const sessions = new Map(); 
+const sessions = new Map(); // token -> session (in memory, cleared on restart)
 const hash = p => { const s = crypto.randomBytes(16); return s.toString('base64') + '$' + crypto.pbkdf2Sync(p, s, 100000, 32, 'sha256').toString('base64'); };
 const verify = (p, st) => {
   const [s, h] = String(st).split('$'); if (!h) return false;
   const a = crypto.pbkdf2Sync(p, Buffer.from(s, 'base64'), 100000, 32, 'sha256'), b = Buffer.from(h, 'base64');
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
-function need(req, ...roles) { 
+function need(req, ...roles) { // 401 = not signed in, 403 = role not allowed
   const h = req.headers.authorization || '';
   const s = h.startsWith('Bearer ') ? sessions.get(h.slice(7).trim()) : null;
   if (!s || s.expires < Date.now()) fail(401, 'Please sign in again.');
@@ -62,6 +61,7 @@ function validateSlot(start, dur, pr) {
   if (!PRI.includes(pr)) fail(400, 'Priority must be Elective, Urgent, or Emergency.');
 }
 
+// Throws HTTP 409 naming the overlapping room, staff member, or equipment.
 async function checkConflicts(room, date, start, dur, priority, team, eq, excludeId) {
   const end = start + dur;
   if (end > 1440) fail(400, 'A procedure must end before midnight.');
@@ -89,6 +89,7 @@ async function checkConflicts(room, date, start, dur, priority, team, eq, exclud
   }
 }
 
+// Open slots = operating windows minus maintenance/blocked periods and booked procedures.
 function openSlots(room, av, booked) {
   if (room.status !== 'Active') return [];
   let windows = av.filter(a => a.availabilityType === 'Available').map(a => [mins(a.startTime), mins(a.endTime)]);
@@ -152,30 +153,11 @@ const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 const get = (p, fn) => app.get(p, wrap(fn)), post = (p, fn) => app.post(p, wrap(fn)), put = (p, fn) => app.put(p, wrap(fn)), del = (p, fn) => app.delete(p, wrap(fn));
-const dropSessions = id => { for (const [tk, s] of sessions) if (String(s.userId) === String(id)) sessions.delete(tk); }; 
+const dropSessions = id => { for (const [tk, s] of sessions) if (String(s.userId) === String(id)) sessions.delete(tk); }; // forces re-login
 
-// TEMPORARY SETUP ROUTE
-get('/api/setup-admin', async (req, res) => {
-  try {
-    const passwordHash = hash('Admin@123'); 
-    await C.users.updateOne(
-      { username: 'oradmin' },
-      { 
-        $set: { 
-          username: 'oradmin', 
-          passwordHash: passwordHash, 
-          fullName: 'System Administrator', 
-          role: 'Administrator', 
-          status: 'Active',
-          createdAt: new Date()
-        } 
-      },
-      { upsert: true } 
-    );
-    res.json({ message: 'Admin user created successfully!' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+get('/api/health', async (req, res) => {
+  let ok = true; try { await db.command({ ping: 1 }); } catch { ok = false; }
+  res.json({ status: 'ok', databaseConnected: ok, database: DBN, time: new Date() });
 });
 
 post('/api/auth/login', async (req, res) => {
@@ -184,11 +166,12 @@ post('/api/auth/login', async (req, res) => {
   const u = await C.users.findOne({ username: username.trim(), status: 'Active' });
   if (!u || !verify(password, u.passwordHash)) fail(401, 'Invalid username or password.');
   const token = crypto.randomBytes(24).toString('hex');
-  const s = { userId: u._id, username: u.username, fullName: u.fullName, role: u.role, expires: Date.now() + 8 * 3600e3 };
+  const s = { userId: u._id, username: u.username, fullName: u.fullName, role: u.role, roleTitle: u.roleTitle || null, expires: Date.now() + CFG.SESSION_HOURS * 3600e3 };
   sessions.set(token, s); await audit(s, 'Login', 'users', u._id, 'User signed in', req);
-  res.json({ token, role: u.role, fullName: u.fullName, username: u.username });
+  res.json({ token, role: u.role, roleTitle: u.roleTitle || null, fullName: u.fullName, username: u.username });
 });
 
+// ---- rooms / availability / reference data ----
 get('/api/rooms', async (req, res) => {
   need(req); const d = pDate(req.query.date || todayStr());
   const [rooms, av, sch] = await Promise.all([C.rooms.find().sort({ roomCode: 1 }).toArray(), C.avail.find({ date: d }).toArray(),
@@ -219,6 +202,7 @@ get('/api/staff', async (req, res) => {
   res.json(l.map(x => ({ id: String(x._id), fullName: x.fullName, username: x.username })));
 });
 
+// ---- patients ----
 const initKey = s => String(s || '').replace(/[^A-Za-z]/g, '').toUpperCase();
 async function newPatient(p, createdBy) {
   const first = p.firstName.trim(), last = p.lastName.trim(), n = (await C.patients.countDocuments()) + 1;
@@ -241,6 +225,7 @@ post('/api/patients', async (req, res) => {
   res.json({ id: String(p._id), patientCode: p.patientCode, message: `Patient ${p.fullName} saved (${p.patientCode}).` });
 });
 
+// ---- cases (every case is linked to a patient record) ----
 post('/api/cases', async (req, res) => {
   const u = need(req, 'Scheduler', 'Administrator'), r = req.body || {};
   if (blank(r.caseRef)) fail(400, 'Case reference is required.');
@@ -259,6 +244,7 @@ get('/api/cases', async (req, res) => {
   res.json(l.map(x => { const p = pats.get(String(x.patientId)) || {}; return { id: String(x._id), caseRef: x.caseRef, patientId: x.patientId ? String(x.patientId) : null, patientName: p.fullName, patientCode: p.patientCode, patientAlias: x.patientAlias, age: x.age, procedureName: x.procedureName, diagnosis: x.diagnosis, urgency: x.urgency, createdAt: x.createdAt }; }));
 });
 
+// ---- schedules ----
 get('/api/schedules', async (req, res) => {
   need(req); const d = pDate(req.query.date || todayStr());
   res.json(await views(await C.sched.find({ scheduledDate: d }).toArray()));
@@ -307,6 +293,7 @@ put('/api/schedules/:id', async (req, res) => {
   res.json({ id: String(s._id), scheduleId: s.scheduleCode, caseRef: cs?.caseRef, room: room.roomCode, status: s.status, message: `Schedule ${s.scheduleCode} updated: ${s.status}.` });
 });
 
+// ---- administrator ----
 get('/api/admin/records', async (req, res) => {
   const u = need(req, 'Administrator'), d = pDate(req.query.date || todayStr());
   if (req.query.review === '1') await audit(u, 'Review', 'surgical_schedules', null, 'Reviewed admin records', req);
@@ -325,31 +312,69 @@ get('/api/admin/records', async (req, res) => {
     dailySchedule: await views(day),
     roomUse: rooms.map(r => { const l = active.filter(s => s.roomId.equals(r._id)); const m = l.reduce((n, s) => n + s.durationMinutes, 0); return { roomCode: r.roomCode, roomName: r.roomName, status: r.status, procedures: l.length, bookedMinutes: m, utilization: Math.min(100, Math.round(m * 100 / (OPEN_TO - OPEN_FROM))) }; }),
     changes: await views(changed), alerts,
-    audit: logs.map(a => { const x = uMap.get(String(a.userId)); return { id: String(a._id), user: x ? `${x.username} (${x.role})` : 'unknown', action: a.action, entityType: a.entityType, details: a.details, timestamp: a.timestamp, ipAddress: a.ipAddress }; })
+    audit: logs.map(a => { const x = uMap.get(String(a.userId)); return { id: String(a._id), user: x ? `${x.username} (${x.roleTitle || x.role})` : 'unknown', action: a.action, entityType: a.entityType, details: a.details, timestamp: a.timestamp, ipAddress: a.ipAddress }; })
   });
 });
 get('/api/admin/users', async (req, res) => {
   need(req, 'Administrator'); const l = await C.users.find().sort({ username: 1 }).toArray();
-  res.json(l.map(x => ({ id: String(x._id), username: x.username, fullName: x.fullName, role: x.role, status: x.status, createdAt: x.createdAt })));
+  res.json(l.map(x => ({ id: String(x._id), username: x.username, fullName: x.fullName, role: x.role, roleTitle: x.roleTitle || null, status: x.status, createdAt: x.createdAt })));
 });
 post('/api/admin/users', async (req, res) => {
   const s = need(req, 'Administrator'), r = req.body || {};
   if (blank(r.username) || blank(r.fullName)) fail(400, 'Username and full name are required.');
   if (!r.password || r.password.length < 6) fail(400, 'Password must be at least 6 characters.');
-  if (!['Administrator', 'Scheduler', 'SurgicalStaff'].includes(r.role)) fail(400, 'Role must be Administrator, Scheduler, or SurgicalStaff.');
-  const ins = await C.users.insertOne({ username: r.username.trim(), passwordHash: hash(r.password), fullName: r.fullName.trim(), role: r.role, status: 'Active', createdAt: new Date() });
-  await audit(s, 'Create', 'users', ins.insertedId, `Created ${r.role} account ${r.username.trim()}`, req);
+  const rr = await resolveRole(r.role);
+  const ins = await C.users.insertOne({ username: r.username.trim(), passwordHash: hash(r.password), fullName: r.fullName.trim(), role: rr.role, ...(rr.roleTitle ? { roleTitle: rr.roleTitle } : {}), status: 'Active', createdAt: new Date() });
+  await audit(s, 'Create', 'users', ins.insertedId, `Created ${rr.roleTitle || rr.role} account ${r.username.trim()}`, req);
   res.json({ id: String(ins.insertedId), message: `Account ${r.username.trim()} created.` });
 });
 
+// ---- Administrator: custom roles ("Add role") ----
+// A custom role has a name and an ACCESS LEVEL that decides what its accounts may do:
+//   Scheduler     -> register patients/cases, create/move/cancel schedules, set room availability
+//   SurgicalStaff -> view schedules, can be assigned to surgical teams
+get('/api/admin/roles', async (req, res) => {
+  need(req, 'Administrator');
+  const l = await C.roles.find().sort({ name: 1 }).toArray();
+  res.json({ custom: await Promise.all(l.map(async x => ({ id: String(x._id), name: x.name, accessLevel: x.accessLevel, description: x.description || '', createdAt: x.createdAt, accounts: await C.users.countDocuments({ roleTitle: x.name }) }))) });
+});
+post('/api/admin/roles', async (req, res) => {
+  const s = need(req, 'Administrator'), r = req.body || {};
+  if (blank(r.name)) fail(400, 'Role name is required.');
+  const name = r.name.trim().replace(/\s+/g, ' ');
+  if (name.length < 2 || name.length > 40) fail(400, 'Role name must be 2 to 40 characters.');
+  if (/[\u0000-\u001f<>]/.test(name)) fail(400, 'Role name contains characters that are not allowed.');
+  if (!ACCESS_LEVELS.includes(r.accessLevel)) fail(400, 'Choose an access level: Scheduler or Surgical staff.');
+  const description = typeof r.description === 'string' ? r.description.trim().slice(0, 120) : '';
+  const nameKey = name.toLowerCase();
+  if (RESERVED_ROLE_NAMES.includes(nameKey)) fail(409, `"${name}" is already a built-in role.`);
+  if (await C.roles.findOne({ nameKey })) fail(409, `The role "${name}" already exists.`);
+  const ins = await C.roles.insertOne({ name, nameKey, accessLevel: r.accessLevel, description, createdAt: new Date() });
+  await audit(s, 'Create', 'roles', ins.insertedId, `Created role ${name} (access level: ${r.accessLevel})`, req);
+  res.json({ id: String(ins.insertedId), message: `Role "${name}" added.` });
+});
+del('/api/admin/roles/:id', async (req, res) => {
+  const me = need(req, 'Administrator'), o = oid(req.params.id);
+  const ro = o && await C.roles.findOne({ _id: o }); if (!ro) fail(404, 'Role not found.');
+  const n = await C.users.countDocuments({ roleTitle: ro.name });
+  if (n) fail(409, `${n} account(s) still use the role "${ro.name}". Change their role first, then delete it.`);
+  await C.roles.deleteOne({ _id: ro._id });
+  await audit(me, 'Delete', 'roles', ro._id, `Deleted role ${ro.name}`, req);
+  res.json({ message: `Role "${ro.name}" deleted.` });
+});
+
+// Administrator: manage any account (edit name/role/status, reset password) - sessions of changed accounts are ended.
 put('/api/admin/users/:id', async (req, res) => {
   const me = need(req, 'Administrator'), r = req.body || {}, o = oid(req.params.id);
   const u = o && await C.users.findOne({ _id: o }); if (!u) fail(404, 'Account not found.');
   const self = String(u._id) === String(me.userId), set = {};
   if (r.fullName !== undefined) { if (blank(r.fullName)) fail(400, 'Full name is required.'); if (r.fullName.trim() !== u.fullName) set.fullName = r.fullName.trim(); }
-  if (r.role !== undefined && r.role !== u.role) {
-    if (!['Administrator', 'Scheduler', 'SurgicalStaff'].includes(r.role)) fail(400, 'Role must be Administrator, Scheduler, or SurgicalStaff.');
-    if (self) fail(409, 'You cannot change your own role.'); set.role = r.role;
+  let newLabel = null, unset = null;
+  if (r.role !== undefined && r.role !== (u.roleTitle || u.role)) {
+    const rr = await resolveRole(r.role);
+    if (self) fail(409, 'You cannot change your own role.');
+    set.role = rr.role; newLabel = rr.roleTitle || rr.role;
+    if (rr.roleTitle) set.roleTitle = rr.roleTitle; else if (u.roleTitle) unset = { roleTitle: '' };
   }
   if (r.status !== undefined && r.status !== u.status) {
     if (!['Active', 'Inactive'].includes(r.status)) fail(400, 'Status must be Active or Inactive.');
@@ -357,9 +382,9 @@ put('/api/admin/users/:id', async (req, res) => {
   }
   if (r.password) { if (r.password.length < 6) fail(400, 'Password must be at least 6 characters.'); set.passwordHash = hash(r.password); }
   if (!Object.keys(set).length) fail(400, 'No changes were provided.');
-  await C.users.updateOne({ _id: u._id }, { $set: set });
+  await C.users.updateOne({ _id: u._id }, { $set: set, ...(unset ? { $unset: unset } : {}) });
   if (!self && (set.role || set.status || set.passwordHash)) dropSessions(u._id);
-  const what = Object.keys(set).map(k => k === 'passwordHash' ? 'password reset' : `${k} -> ${set[k]}`).join(', ');
+  const what = Object.keys(set).filter(k => k !== 'roleTitle').map(k => k === 'passwordHash' ? 'password reset' : k === 'role' ? `role -> ${newLabel}` : `${k} -> ${set[k]}`).join(', ');
   await audit(me, 'Update', 'users', u._id, `Updated account ${u.username}: ${what}`, req);
   res.json({ id: String(u._id), message: `Account ${u.username} updated.` });
 });
@@ -370,12 +395,13 @@ del('/api/admin/users/:id', async (req, res) => {
   const linked = await C.cases.countDocuments({ registeredBy: u._id }) + await C.sched.countDocuments({ $or: [{ scheduledBy: u._id }, { 'teamMembers.userId': u._id }] });
   if (linked) fail(409, 'This account is linked to cases or schedules. Set it to Inactive instead of deleting it.');
   await C.users.deleteOne({ _id: u._id }); dropSessions(u._id);
-  await audit(me, 'Delete', 'users', u._id, `Deleted ${u.role} account ${u.username}`, req);
+  await audit(me, 'Delete', 'users', u._id, `Deleted ${u.roleTitle || u.role} account ${u.username}`, req);
   res.json({ message: `Account ${u.username} deleted.` });
 });
 
+// ---------------- errors ----------------
 app.use('/api', (req, res) => res.status(404).json({ message: 'API route not found.' }));
-app.use((err, req, res, next) => { 
+app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   let code = 500, msg = 'Unexpected server error. Please try again or contact the administrator.';
   if (err instanceof ApiError) { code = err.code; msg = err.message; }
   else if (err.type === 'entity.parse.failed') { code = 400; msg = 'Invalid or missing request information.'; }
@@ -385,40 +411,72 @@ app.use((err, req, res, next) => {
   res.status(code).json({ message: msg });
 });
 
-async function startServer() {
-  // 1. Start listening FIRST so Render detects the port immediately
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server is running on port ${PORT}`);
-  });
-
-  // 2. Connect to MongoDB AFTER the port is open
-  try {
-    console.log("Connecting to MongoDB...");
-    const client = new MongoClient(URI, { serverSelectionTimeoutMS: 5000 });
-    await client.connect();
-    db = client.db(DBN);
-
-    C.users = db.collection('users');
-    C.patients = db.collection('patients');
-    C.cases = db.collection('surgical_cases');
-    C.rooms = db.collection('rooms');
-    C.avail = db.collection('room_availability');
-    C.sched = db.collection('surgical_schedules');
-    C.audit = db.collection('audit_logs');
-
-    console.log("Successfully connected to MongoDB.");
-
-    process.on('SIGTERM', () => {
-      server.close(() => {
-        client.close(false).then(() => process.exit(0));
-      });
-    });
-
-  } catch (err) {
-    console.error("FATAL: Could not connect to MongoDB. Check your MONGODB_URI and Atlas Network Access settings.");
-    console.error(err);
-    process.exit(1); 
+// Links older cases (that only stored initials) to full patient records. Runs at every start; already-linked cases are skipped.
+const SEED_PATIENTS = { JD: ['Juan', 'Dela Cruz', 'Male', '0917-123-0001'], MS: ['Mario', 'Santiago', 'Male', '0917-123-0002'], AR: ['Ana', 'Ramirez', 'Female', '0917-123-0003'],
+  LC: ['Luz', 'Castillo', 'Female', '0917-123-0004'], PT: ['Pedro', 'Tolentino', 'Male', '0917-123-0005'] };
+async function linkCases() {
+  for (const c of await C.cases.find({ patientId: { $exists: false } }).toArray()) {
+    const key = initKey(c.patientAlias); let p = (await C.patients.find().toArray()).find(x => initKey(x.initials) === key);
+    if (!p) { const s = SEED_PATIENTS[key] || [key[0] || 'Unknown', key.slice(1) || 'Patient', null, null]; p = await newPatient({ firstName: s[0], lastName: s[1], age: c.age, sex: s[2], contactNumber: s[3] }, null); }
+    await C.cases.updateOne({ _id: c._id }, { $set: { patientId: p._id, patientAlias: p.initials } });
   }
 }
 
-startServer();
+// ---------------- startup: connect, index, seed ----------------
+let db;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const lanAddresses = () => Object.values(os.networkInterfaces()).flat().filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address);
+
+async function connectWithRetry() { // keeps trying, so the server can be started before MongoDB is ready
+  const safeUri = URI.replace(/\/\/[^@/]*@/, '//***:***@');
+  for (let attempt = 1; ; attempt++) {
+    const client = new MongoClient(URI, { serverSelectionTimeoutMS: 5000 });
+    try { await client.connect(); await client.db(DBN).command({ ping: 1 }); return client; }
+    catch (e) {
+      await client.close().catch(() => {});
+      console.error(`[DB] Cannot reach MongoDB at ${safeUri} (attempt ${attempt}): ${e.message}`);
+      console.error('[DB] Check: MongoDB service running? correct IP/port? username/password? firewall? Retrying in 5 seconds...');
+      await sleep(5000);
+    }
+  }
+}
+
+(async () => {
+  try {
+    const client = await connectWithRetry(); db = client.db(DBN);
+    const col = n => db.collection(PREFIX + n);
+    Object.assign(C, { users: col('users'), rooms: col('operating_rooms'), avail: col('room_availability'),
+      patients: col('patients'), cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
+    // Indexes: on a shared database another subsystem may already own an index with a different definition. Warn, do not crash.
+    const idx = [[C.users, { username: 1 }, { unique: true }], [C.rooms, { roomCode: 1 }, { unique: true }], [C.avail, { roomId: 1, date: 1 }, {}],
+      [C.cases, { caseRef: 1 }, { unique: true }], [C.patients, { patientCode: 1 }, { unique: true }], [C.sched, { scheduleCode: 1 }, { unique: true }],
+      [C.roles, { nameKey: 1 }, { unique: true }], [C.sched, { scheduledDate: 1, roomId: 1 }, {}], [C.audit, { timestamp: -1 }, {}]];
+    for (const [c, k, o] of idx) await c.createIndex(k, o).catch(e => console.warn(`[DB] Index on ${c.collectionName} skipped: ${e.message}`));
+    if (!(await C.rooms.countDocuments())) await C.rooms.insertMany([
+      { roomCode: 'OR-1', roomName: 'Operating Room 1', location: '2nd Floor, East Wing', specialty: 'General Surgery', status: 'Active' },
+      { roomCode: 'OR-2', roomName: 'Operating Room 2', location: '2nd Floor, East Wing', specialty: 'Orthopedic', status: 'Active' },
+      { roomCode: 'OR-3', roomName: 'Operating Room 3', location: '2nd Floor, West Wing', specialty: 'OB-GYN', status: 'Active' },
+      { roomCode: 'OR-4', roomName: 'Operating Room 4', location: '3rd Floor', specialty: 'Cardiac', status: 'Active' },
+      { roomCode: 'OR-5', roomName: 'Operating Room 5', location: '3rd Floor', specialty: 'Minor Procedures', status: 'Under maintenance' }]);
+    if (!(await C.users.countDocuments())) {
+      // Staff password comes from STAFF_PASSWORD in .env; otherwise a random one is printed once.
+      const staffPw = process.env.STAFF_PASSWORD || crypto.randomBytes(9).toString('base64url');
+      if (!process.env.STAFF_PASSWORD) console.log(`[SETUP] Temporary password for new staff accounts: ${staffPw}`);
+      const U = (username, p, fullName, role) => ({ username, passwordHash: hash(p), fullName, role, status: 'Active', createdAt: new Date() });
+      await C.users.insertMany([U(CFG.ADMIN_USERNAME, CFG.ADMIN_PASSWORD, 'System Administrator', 'Administrator'),
+        U('scheduler', staffPw, 'Sofia Ramos (OR Scheduler)', 'Scheduler'), U('surgeon', staffPw, 'Dr. Maria Santos (Surgeon)', 'SurgicalStaff'),
+        U('anesth', staffPw, 'Dr. Paolo Reyes (Anesthesiologist)', 'SurgicalStaff'), U('nurse', staffPw, 'Ana Cruz, RN (Nurse)', 'SurgicalStaff')]);
+    }
+    await linkCases();
+    const server = app.listen(PORT, HOST, () => {
+      console.log(`\nSurgiSchedule OR is running (database: ${DBN}${PREFIX ? ', collection prefix: ' + PREFIX : ''})`);
+      console.log(`  On this computer : http://localhost:${PORT}/`);
+      for (const ip of lanAddresses()) console.log(`  Other devices    : http://${ip}:${PORT}/   <-- type this in their browser`);
+      console.log('  (devices need to be on the same LAN; a cloud database also needs internet on this PC)\n');
+    });
+    server.on('error', e => {
+      console.error(e.code === 'EADDRINUSE' ? `\n[ERROR] Port ${PORT} is already in use. Close the other server window or change PORT in .env.` : `\n[ERROR] ${e.message}`);
+      process.exit(1);
+    });
+  } catch (e) { console.error('\n[ERROR] Startup failed: ' + e.message); process.exit(1); }
+})();
