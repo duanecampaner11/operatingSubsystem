@@ -22,7 +22,7 @@ function renderLogin(root,{adminOnly=false,onLogin}){
   const other=adminOnly?{href:'employee.html',label:'Employee Login',icon:'team'}:{href:'admin.html',label:'Administrator Login',icon:'shield'};
   root.innerHTML=`<div class="auth"><section class="hero"><span class="pill">Asian Development Foundation College</span>
   <h1>SurgiSchedule <em>OR</em></h1><h2>${adminOnly?'Administrator Console — Schedules, Reports & Audit Trail':'Operating Room &amp; Surgical Scheduling System'}</h2>
-  <p class="tag"><b>Better scheduling. Safer surgeries.</b><br>Manage room availability, surgical cases, teams and equipment all in one place.</p>
+  <p class="tag"><b>Better scheduling. Safer surgeries.</b><br>Manage room availability, surgical procedures, teams and equipment all in one place.</p>
   <div class="tiles"><div class="tile">${ic('room',34)}Room<br>Availability</div><div class="tile">${ic('cal',34)}Procedure<br>Scheduling</div><div class="tile">${ic('team',34)}Team &amp;<br>Equipment</div><div class="tile">${ic('chart',34)}Reports &amp;<br>Audit Trail</div></div>
   <p class="sub">Subsystem of the Integrated Hospital Information System · integrates with MedRecords HIS (patients) and MediAdmit (admissions)</p></section>
   <section class="panel"><form class="card" id="lf" autocomplete="off"><div class="logo">${ic('heart',64)}</div><h3>SurgiSchedule OR</h3><p class="lead">${adminOnly?'Administrator sign-in':'Employee sign-in'}</p>

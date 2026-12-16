@@ -132,7 +132,7 @@ function buildEquipment(req) {
   }
   return [...map].map(([name, quantity]) => ({ name, quantity }));
 }
-// Patients are looked up in the shared registry first, then in this app's own older patient records (so earlier cases keep their names).
+// Patients are looked up in the shared registry first, then in this app's own older patient records (so earlier schedules keep their names).
 async function patientsByIds(ids) {
   const q = { _id: { $in: ids } }, reg = await C.patients.find(q).toArray(), seen = new Set(reg.map(p => String(p._id)));
   const old = C.legacyPatients ? (await C.legacyPatients.find(q).toArray()).filter(p => !seen.has(String(p._id))) : [];
@@ -143,14 +143,18 @@ async function allPatients() {
   return [...reg, ...(C.legacyPatients ? (await C.legacyPatients.find().toArray()).filter(p => !seen.has(String(p._id))) : [])];
 }
 async function views(list) {
-  const cases = new Map((await C.cases.find({ _id: { $in: [...new Set(list.map(s => String(s.caseId)))].map(x => new ObjectId(x)) } }).toArray()).map(c => [String(c._id), c]));
+  // Schedules now store patientId + procedureName directly. Older schedules (made before Cases was removed) still point to a case; we read it only as a fallback.
+  const caseIds = [...new Set(list.filter(s => !s.patientId && s.caseId).map(s => String(s.caseId)))].map(x => new ObjectId(x));
+  const legacy = new Map((caseIds.length ? await C.cases.find({ _id: { $in: caseIds } }).toArray() : []).map(c => [String(c._id), c]));
   const rooms = new Map((await C.rooms.find().toArray()).map(r => [String(r._id), r]));
-  const pids = [...new Set([...cases.values()].map(c => String(c.patientId)))].filter(x => /^[0-9a-f]{24}$/.test(x)).map(x => new ObjectId(x));
+  const pidOf = s => String(s.patientId || legacy.get(String(s.caseId))?.patientId || '');
+  const pids = [...new Set(list.map(pidOf))].filter(x => /^[0-9a-f]{24}$/.test(x)).map(x => new ObjectId(x));
   const pats = new Map((await patientsByIds(pids)).map(p => [String(p._id), p]));
   return list.sort((a, b) => a.scheduledDate - b.scheduledDate || a.startTime.localeCompare(b.startTime)).map(s => {
-    const c = cases.get(String(s.caseId)) || {}, r = rooms.get(String(s.roomId)) || {}, pt = pats.get(String(c.patientId)) || {};
+    const lc = legacy.get(String(s.caseId)) || {}, r = rooms.get(String(s.roomId)) || {}, pt = pats.get(pidOf(s)) || {};
     return {
-      id: String(s._id), scheduleCode: s.scheduleCode, caseRef: c.caseRef, patientAlias: c.patientAlias, patientName: pt.fullName, patientCode: pt.patientCode, procedureName: c.procedureName,
+      id: String(s._id), scheduleCode: s.scheduleCode, patientName: pt.fullName || lc.patientAlias, patientCode: pt.patientCode, patientAlias: pt.initials || lc.patientAlias, procedureName: s.procedureName || lc.procedureName,
+      diagnosis: s.diagnosis || lc.diagnosis || null,
       roomId: String(s.roomId), room: r.roomCode, roomName: r.roomName, date: dstr(s.scheduledDate), startTime: s.startTime,
       endTime: fmt(mins(s.startTime) + s.durationMinutes), durationMinutes: s.durationMinutes, priority: s.priority, status: s.status,
       teamMembers: s.teamMembers.map(m => ({ userId: String(m.userId), name: m.name, role: m.role })), equipment: s.equipment,
@@ -224,13 +228,12 @@ async function newPatient(p, createdBy) {
 }
 get('/api/patients', async (req, res) => {
   need(req);
-  const [pl, cl, sl, rl] = await Promise.all([C.patients.find().sort({ fullName: 1 }).toArray(), C.cases.find().toArray(),
+  const [pl, cl, sl, rl] = await Promise.all([C.patients.find().sort({ fullName: 1 }).toArray(), C.cases.find().toArray(), // cases: legacy lookup only
     C.sched.find({ status: { $ne: 'Cancelled' } }).sort({ scheduledDate: 1 }).toArray(), C.rooms.find().toArray()]);
   const rooms = new Map(rl.map(r => [String(r._id), r.roomCode])), caseOf = new Map(cl.map(c => [String(c._id), c]));
   res.json(pl.map(p => ({ id: String(p._id), patientCode: p.patientCode, fullName: p.fullName, firstName: p.firstName, lastName: p.lastName, initials: p.initials, age: p.age, sex: p.sex, contactNumber: p.contactNumber,
-    cases: cl.filter(c => String(c.patientId) === String(p._id)).map(c => ({ caseRef: c.caseRef, procedureName: c.procedureName, urgency: c.urgency })),
-    schedules: sl.filter(x => { const c = caseOf.get(String(x.caseId)); return c && String(c.patientId) === String(p._id); })
-      .map(x => ({ date: dstr(x.scheduledDate), startTime: x.startTime, room: rooms.get(String(x.roomId)) || null, status: x.status, caseRef: caseOf.get(String(x.caseId)).caseRef })) })));
+    schedules: sl.filter(x => String(x.patientId || caseOf.get(String(x.caseId))?.patientId) === String(p._id))
+      .map(x => ({ date: dstr(x.scheduledDate), startTime: x.startTime, room: rooms.get(String(x.roomId)) || null, status: x.status, procedureName: x.procedureName || caseOf.get(String(x.caseId))?.procedureName || null })) })));
 });
 get('/api/patients/source', async (req, res) => { need(req); res.json({ readOnly: !!CFG.PATIENTS_DB, source: CFG.PATIENTS_DB ? `${CFG.PATIENTS_DB}.${CFG.PATIENTS_COLLECTION}` : 'local' }); });
 post('/api/patients', async (req, res) => {
@@ -243,25 +246,6 @@ post('/api/patients', async (req, res) => {
   res.json({ id: String(p._id), patientCode: p.patientCode, message: `Patient ${p.fullName} saved (${p.patientCode}).` });
 });
 
-// ---- cases (every case is linked to a patient record) ----
-post('/api/cases', async (req, res) => {
-  const u = need(req, 'Scheduler', 'Administrator'), r = req.body || {};
-  if (blank(r.caseRef)) fail(400, 'Case reference is required.');
-  if (blank(r.procedureName)) fail(400, 'Procedure name is required.');
-  const po = oid(r.patientId), pt = po && await C.patients.findOne({ _id: po });
-  if (!pt) fail(400, 'Select a registered patient for this case.');
-  const urg = r.urgency || 'Elective'; if (!PRI.includes(urg)) fail(400, 'Urgency must be Elective, Urgent, or Emergency.');
-  const cs = { caseRef: r.caseRef.trim().toUpperCase(), patientId: pt._id, patientAlias: pt.initials, age: pt.age, procedureName: r.procedureName.trim(), diagnosis: r.diagnosis || null, urgency: urg, registeredBy: u.userId, createdAt: new Date() };
-  const ins = await C.cases.insertOne(cs);
-  await audit(u, 'Create', 'surgical_cases', ins.insertedId, `Registered case ${cs.caseRef} for ${pt.patientCode}: ${cs.procedureName}`, req);
-  res.json({ id: String(ins.insertedId), caseRef: cs.caseRef, message: 'Case saved to the database successfully.' });
-});
-get('/api/cases', async (req, res) => {
-  need(req); const l = await C.cases.find().sort({ createdAt: -1 }).limit(200).toArray();
-  const pats = new Map((await allPatients()).map(p => [String(p._id), p]));
-  res.json(l.map(x => { const p = pats.get(String(x.patientId)) || {}; return { id: String(x._id), caseRef: x.caseRef, patientId: x.patientId ? String(x.patientId) : null, patientName: p.fullName, patientCode: p.patientCode, patientAlias: x.patientAlias, age: x.age, procedureName: x.procedureName, diagnosis: x.diagnosis, urgency: x.urgency, createdAt: x.createdAt }; }));
-});
-
 // ---- schedules ----
 get('/api/schedules', async (req, res) => {
   need(req); const d = pDate(req.query.date || todayStr());
@@ -270,19 +254,19 @@ get('/api/schedules', async (req, res) => {
 
 post('/api/schedules', async (req, res) => {
   const u = need(req, 'Scheduler', 'Administrator'), r = req.body || {};
-  if (blank(r.caseRef)) fail(400, 'Case reference is required.');
-  const cref = r.caseRef.trim().toUpperCase();
-  const cs = await C.cases.findOne({ caseRef: cref }) || fail(404, `Case ${cref} was not found. Register the case first.`);
+  const po = oid(r.patientId), pt = po && await C.patients.findOne({ _id: po });
+  if (!pt) fail(400, 'Select a registered patient.');
+  if (blank(r.procedureName)) fail(400, 'Procedure name is required.');
   const room = await findRoom(r.roomId), date = pDate(r.date);
-  const dur = r.durationMinutes ?? 0, pr = blank(r.priority) ? cs.urgency : r.priority;
+  const dur = r.durationMinutes ?? 0, pr = blank(r.priority) ? 'Elective' : r.priority;
   validateSlot(r.startTime, dur, pr);
   const team = await buildTeam(r.teamMembers), eq = buildEquipment(r.equipment);
   await checkConflicts(room, date, mins(r.startTime), dur, pr, team, eq, null);
   const n = (await C.sched.countDocuments()) + 1, now = new Date();
-  const s = { scheduleCode: `SCH-${date.getUTCFullYear()}-${String(n).padStart(4, '0')}`, caseId: cs._id, roomId: room._id, scheduledBy: u.userId, scheduledDate: date, startTime: r.startTime, durationMinutes: dur, priority: pr, status: 'Scheduled', teamMembers: team, equipment: eq, cancelReason: null, createdAt: now, updatedAt: now };
+  const s = { scheduleCode: `SCH-${date.getUTCFullYear()}-${String(n).padStart(4, '0')}`, patientId: pt._id, procedureName: r.procedureName.trim(), diagnosis: blank(r.diagnosis) ? null : r.diagnosis.trim(), roomId: room._id, scheduledBy: u.userId, scheduledDate: date, startTime: r.startTime, durationMinutes: dur, priority: pr, status: 'Scheduled', teamMembers: team, equipment: eq, cancelReason: null, createdAt: now, updatedAt: now };
   const ins = await C.sched.insertOne(s);
-  await audit(u, 'Create', 'surgical_schedules', ins.insertedId, `Scheduled ${cs.caseRef} in ${room.roomCode} on ${r.date} ${s.startTime} (${dur} min)`, req);
-  res.json({ id: String(ins.insertedId), scheduleId: s.scheduleCode, caseRef: cs.caseRef, room: room.roomCode, status: s.status, message: 'Schedule saved to the database successfully.' });
+  await audit(u, 'Create', 'surgical_schedules', ins.insertedId, `Scheduled ${pt.patientCode} (${s.procedureName}) in ${room.roomCode} on ${r.date} ${s.startTime} (${dur} min)`, req);
+  res.json({ id: String(ins.insertedId), scheduleId: s.scheduleCode, room: room.roomCode, status: s.status, message: 'Schedule saved to the database successfully.' });
 });
 
 put('/api/schedules/:id', async (req, res) => {
@@ -305,10 +289,9 @@ put('/api/schedules/:id', async (req, res) => {
     if (action === 'reschedule') { s.status = 'Rescheduled'; s.cancelReason = r.cancelReason || null; }
   }
   s.updatedAt = new Date(); await C.sched.replaceOne({ _id: s._id }, s);
-  const cs = await C.cases.findOne({ _id: s.caseId });
   const label = { cancel: 'Cancel', reschedule: 'Reschedule' }[action] || 'Update';
   await audit(u, label, 'surgical_schedules', s._id, `${label} ${s.scheduleCode}: ${room.roomCode} ${dstr(s.scheduledDate)} ${s.startTime} ${s.cancelReason || ''}`.trim(), req);
-  res.json({ id: String(s._id), scheduleId: s.scheduleCode, caseRef: cs?.caseRef, room: room.roomCode, status: s.status, message: `Schedule ${s.scheduleCode} updated: ${s.status}.` });
+  res.json({ id: String(s._id), scheduleId: s.scheduleCode, room: room.roomCode, status: s.status, message: `Schedule ${s.scheduleCode} updated: ${s.status}.` });
 });
 
 // ---- administrator ----
@@ -326,7 +309,7 @@ get('/api/admin/records', async (req, res) => {
   const uMap = new Map(users.map(x => [String(x._id), x]));
   res.json({
     date: dstr(d),
-    stats: { totalSchedules: await C.sched.countDocuments(), today: active.length, cancelled: changed.filter(s => s.status === 'Cancelled').length, rescheduled: changed.filter(s => s.status === 'Rescheduled').length, totalCases: await C.cases.countDocuments() },
+    stats: { totalSchedules: await C.sched.countDocuments(), today: active.length, cancelled: changed.filter(s => s.status === 'Cancelled').length, rescheduled: changed.filter(s => s.status === 'Rescheduled').length },
     dailySchedule: await views(day),
     roomUse: rooms.map(r => { const l = active.filter(s => s.roomId.equals(r._id)); const m = l.reduce((n, s) => n + s.durationMinutes, 0); return { roomCode: r.roomCode, roomName: r.roomName, status: r.status, procedures: l.length, bookedMinutes: m, utilization: Math.min(100, Math.round(m * 100 / (OPEN_TO - OPEN_FROM))) }; }),
     changes: await views(changed), alerts,
@@ -349,7 +332,7 @@ post('/api/admin/users', async (req, res) => {
 
 // ---- Administrator: custom roles ("Add role") ----
 // A custom role has a name and an ACCESS LEVEL that decides what its accounts may do:
-//   Scheduler     -> register patients/cases, create/move/cancel schedules, set room availability
+//   Scheduler     -> register patients, create/move/cancel schedules, set room availability
 //   SurgicalStaff -> view schedules, can be assigned to surgical teams
 get('/api/admin/roles', async (req, res) => {
   need(req, 'Administrator');
@@ -410,8 +393,8 @@ del('/api/admin/users/:id', async (req, res) => {
   const me = need(req, 'Administrator'), o = oid(req.params.id);
   const u = o && await C.users.findOne({ _id: o }); if (!u) fail(404, 'Account not found.');
   if (String(u._id) === String(me.userId)) fail(409, 'You cannot delete your own account.');
-  const linked = await C.cases.countDocuments({ registeredBy: u._id }) + await C.sched.countDocuments({ $or: [{ scheduledBy: u._id }, { 'teamMembers.userId': u._id }] });
-  if (linked) fail(409, 'This account is linked to cases or schedules. Set it to Inactive instead of deleting it.');
+  const linked = await C.sched.countDocuments({ $or: [{ scheduledBy: u._id }, { 'teamMembers.userId': u._id }] });
+  if (linked) fail(409, 'This account is linked to schedules. Set it to Inactive instead of deleting it.');
   await C.users.deleteOne({ _id: u._id }); dropSessions(u._id);
   await audit(me, 'Delete', 'users', u._id, `Deleted ${u.roleTitle || u.role} account ${u.username}`, req);
   res.json({ message: `Account ${u.username} deleted.` });
@@ -428,18 +411,6 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   else console.error(err);
   res.status(code).json({ message: msg });
 });
-
-// Links older cases (that only stored initials) to full patient records. Runs at every start; already-linked cases are skipped.
-const SEED_PATIENTS = { JD: ['Juan', 'Dela Cruz', 'Male', '0917-123-0001'], MS: ['Mario', 'Santiago', 'Male', '0917-123-0002'], AR: ['Ana', 'Ramirez', 'Female', '0917-123-0003'],
-  LC: ['Luz', 'Castillo', 'Female', '0917-123-0004'], PT: ['Pedro', 'Tolentino', 'Male', '0917-123-0005'] };
-async function linkCases() {
-  if (CFG.PATIENTS_DB) return; // legacy initials-only cases are only auto-linked to this app's own patients
-  for (const c of await C.cases.find({ patientId: { $exists: false } }).toArray()) {
-    const key = initKey(c.patientAlias); let p = (await C.patients.find().toArray()).find(x => initKey(x.initials) === key);
-    if (!p) { const s = SEED_PATIENTS[key] || [key[0] || 'Unknown', key.slice(1) || 'Patient', null, null]; p = await newPatient({ firstName: s[0], lastName: s[1], age: c.age, sex: s[2], contactNumber: s[3] }, null); }
-    await C.cases.updateOne({ _id: c._id }, { $set: { patientId: p._id, patientAlias: p.initials } });
-  }
-}
 
 // ---------------- startup: connect, index, seed ----------------
 let db;
@@ -468,7 +439,7 @@ async function connectWithRetry() { // keeps trying, so the server can be starte
       patients: CFG.PATIENTS_DB ? labPatients(client.db(CFG.PATIENTS_DB).collection(CFG.PATIENTS_COLLECTION)) : col('patients'), legacyPatients: CFG.PATIENTS_DB ? col('patients') : null, cases: col('surgical_cases'), sched: col('surgical_schedules'), audit: col('audit_logs'), roles: col('roles') });
     // Indexes: on a shared database another subsystem may already own an index with a different definition. Warn, do not crash.
     const idx = [[C.users, { username: 1 }, { unique: true }], [C.rooms, { roomCode: 1 }, { unique: true }], [C.avail, { roomId: 1, date: 1 }, {}],
-      [C.cases, { caseRef: 1 }, { unique: true }], [C.patients, { patientCode: 1 }, { unique: true }], [C.sched, { scheduleCode: 1 }, { unique: true }],
+      [C.patients, { patientCode: 1 }, { unique: true }], [C.sched, { scheduleCode: 1 }, { unique: true }],
       [C.roles, { nameKey: 1 }, { unique: true }], [C.sched, { scheduledDate: 1, roomId: 1 }, {}], [C.audit, { timestamp: -1 }, {}]];
     for (const [c, k, o] of idx) await c.createIndex(k, o).catch(e => console.warn(`[DB] Index on ${c.collectionName} skipped: ${e.message}`));
     if (!(await C.rooms.countDocuments())) await C.rooms.insertMany([
@@ -486,7 +457,6 @@ async function connectWithRetry() { // keeps trying, so the server can be starte
         U('scheduler', staffPw, 'Sofia Ramos (OR Scheduler)', 'Scheduler'), U('surgeon', staffPw, 'Dr. Maria Santos (Surgeon)', 'SurgicalStaff'),
         U('anesth', staffPw, 'Dr. Paolo Reyes (Anesthesiologist)', 'SurgicalStaff'), U('nurse', staffPw, 'Ana Cruz, RN (Nurse)', 'SurgicalStaff')]);
     }
-    await linkCases();
     const server = app.listen(PORT, HOST, () => {
       console.log(`\nSurgiSchedule OR is running (database: ${DBN}${PREFIX ? ', collection prefix: ' + PREFIX : ''})`);
       console.log(`  On this computer : http://localhost:${PORT}/`);

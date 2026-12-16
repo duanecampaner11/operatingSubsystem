@@ -11,7 +11,7 @@ const CFG = require('../config');
     const names = (await db.listCollections().toArray()).map(x => x.name).sort();
     console.log(names.length ? 'Collections in this database:' : 'Database is empty (collections are created on first start).');
     for (const n of names) console.log(`  - ${n}  (${await db.collection(n).countDocuments()} docs)`);
-    const mine = ['users', 'operating_rooms', 'room_availability', 'patients', 'surgical_cases', 'surgical_schedules', 'audit_logs', 'roles'].map(n => CFG.PREFIX + n);
+    const mine = ['users', 'operating_rooms', 'room_availability', 'patients', 'surgical_schedules', 'audit_logs', 'roles'].map(n => CFG.PREFIX + n);
     console.log('\nThis subsystem uses:', mine.join(', '));
     const clash = mine.filter(n => names.includes(n));
     if (clash.length) console.log('Already existing (will be reused, not wiped):', clash.join(', '));

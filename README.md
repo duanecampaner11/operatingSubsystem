@@ -21,7 +21,7 @@ Same switch / Wi-Fi router / LAN cable. If only 2 PCs are used, a direct cable w
 
 ## Shared database notes
 - Use the same `OR_MONGO_URI` and `OR_MONGO_DB` you see in Compass.
-- We create/use these collections: `users, operating_rooms, room_availability, patients, surgical_cases, surgical_schedules, audit_logs`. On a shared DB, set `OR_COLLECTION_PREFIX=or_` so we do not clash with other subsystems' `users`/`patients`. (Changing the prefix later means starting with new empty collections.)
+- We create/use these collections: `users, operating_rooms, room_availability, patients, surgical_schedules, audit_logs` (the old `surgical_cases` collection is no longer used; it is only read to show names on schedules made before Cases was removed). On a shared DB, set `OR_COLLECTION_PREFIX=or_` so we do not clash with other subsystems' `users`/`patients`. (Changing the prefix later means starting with new empty collections.)
 - If MongoDB is on another PC, MongoDB must listen on the LAN (`net.bindIp` in mongod.cfg), port 27017 must be allowed in that PC's firewall, and you should enable authentication and use a user in the URI.
 - Default accounts (created only when users collection is empty – change them): admin/ADMIN_PASSWORD from .env · scheduler/Sched@123 · surgeon/Surgeon@123 · anesth/Anes@123 · nurse/Nurse@123
 
