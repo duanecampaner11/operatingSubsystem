@@ -35,7 +35,7 @@ async function tabSchedule(el){
 function editDlg(s,reload){
   const d=$('#dlg');d.innerHTML=`<form id="ef"><h3 style="margin-bottom:4px">${s.scheduleCode} · ${esc(s.patientName||s.patientAlias)}</h3><p class="muted" style="margin-bottom:14px">${esc(s.procedureName)}</p>
   <div class="g2"><div class="full"><label>Action</label><select id="ac"><option value="update">Update details</option><option value="reschedule">Reschedule</option><option value="cancel">Cancel procedure</option><option value="complete">Mark completed</option></select></div>
-  <div><label>Room</label><select id="er">${S.rooms.map(r=>`<option value="${r.roomCode}" ${r.roomCode===s.room?'selected':''}>${r.roomCode} (${esc(r.status)})</option>`).join('')}</select></div>
+  <div><label>Room</label><select id="er">${S.rooms.map(r=>`<option value="${r.roomCode}" ${r.roomCode===s.room?'selected':''} ${r.status!=='Active'&&r.roomCode!==s.room?'disabled':''}>${r.roomCode} (${esc(r.status)}${r.status!=='Active'&&r.roomCode!==s.room?' – unavailable':''})</option>`).join('')}</select></div>
   <div><label>Date</label><input type="date" id="ed" value="${s.date}" min="${s.date<today()?s.date:today()}"></div><div><label>Start time</label><input type="time" id="es" value="${s.startTime}"></div>
   <div><label>Duration (min)</label><input type="number" id="eu" min="15" max="720" value="${s.durationMinutes}"></div>
   <div><label>Priority</label><select id="ep">${['Elective','Urgent','Emergency'].map(p=>`<option ${p===s.priority?'selected':''}>${p}</option>`).join('')}</select></div>
@@ -85,7 +85,7 @@ async function tabNew(el){
   <div><label>Patient *</label><select name="patientId" id="pp">${S.patients.map(p=>`<option value="${p.id}" ${p.id===pick?'selected':''}>${esc(p.fullName)} · ${esc(p.patientCode)}</option>`).join('')||'<option value="">No patients found</option>'}</select></div>
   <div><label>Procedure *</label><input type="text" name="procedureName" placeholder="Laparoscopic cholecystectomy"></div>
   <div class="full"><label>Diagnosis</label><input type="text" name="diagnosis"></div>
-  <div><label>Room *</label><select name="roomId">${S.rooms.map(r=>`<option value="${r.roomCode}">${r.roomCode} – ${esc(r.specialty||'')} (${esc(r.status)})</option>`).join('')}</select></div>
+  <div><label>Room *</label><select name="roomId">${S.rooms.map(r=>`<option value="${r.roomCode}" ${r.status!=='Active'?'disabled':''}>${r.roomCode} – ${esc(r.specialty||'')} (${r.status==='Active'?'Active':esc(r.status)+' – unavailable'})</option>`).join('')}</select></div>
   <div><label>Date *</label><input type="date" name="date" value="${dd}" min="${tod}"></div><div><label>Start time *</label><input type="time" name="startTime" value="${dd===tod?nextQ():'08:00'}"></div>
   <div><label>Duration (minutes) *</label><input type="number" name="durationMinutes" value="90" min="15" max="720"></div><div><label>Priority</label><select name="priority"><option>Elective</option><option>Urgent</option><option>Emergency</option></select></div>
   <div><label>Surgeon</label><select name="m_Surgeon">${so()}</select></div><div><label>Anesthesia staff</label><select name="m_Anesthesiologist">${so()}</select></div><div><label>Nurse</label><select name="m_Nurse">${so()}</select></div>
