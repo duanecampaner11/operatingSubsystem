@@ -32,5 +32,6 @@ module.exports = {
   PREFIX: e.OR_COLLECTION_PREFIX || '',            // e.g. "or_" -> or_users, or_patients ...
   ADMIN_USERNAME: e.ADMIN_USERNAME || 'admin',
   ADMIN_PASSWORD: e.ADMIN_PASSWORD || 'Admin@123',
-  SESSION_HOURS: +e.SESSION_HOURS || 8
+  SESSION_HOURS: +e.SESSION_HOURS || 8,
+  TIMEZONE: e.OR_TIMEZONE || 'Asia/Manila'          // the hospital's time zone; "now" for scheduling is taken from this, not from the server's clock
 };

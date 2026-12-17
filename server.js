@@ -21,7 +21,13 @@ const validTime = t => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test
 const mins = t => { const [h, m] = t.split(':'); return +h * 60 + +m; };
 const fmt = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
 const ov = (a1, a2, b1, b2) => a1 < b2 && b1 < a2;
-const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }; // server's LOCAL date
+// "Now" in the hospital's time zone (OR_TIMEZONE, default Asia/Manila) so a cloud server running on UTC still gets the right date and time.
+const nowLocal = () => {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: CFG.TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date()).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, minutes: +p.hour * 60 + +p.minute };
+};
+const todayStr = () => nowLocal().date;
 const dstr = d => d.toISOString().slice(0, 10);
 const pDate = d => { if (!/^\d{4}-\d{2}-\d{2}$/.test(d || '') || isNaN(new Date(d + 'T00:00:00Z'))) fail(400, 'A valid date (yyyy-MM-dd) is required.'); return new Date(d + 'T00:00:00Z'); };
 const oid = s => { try { const o = new ObjectId(String(s)); return o.toString() === String(s) ? o : null; } catch { return null; } };
@@ -56,6 +62,12 @@ const audit = (s, action, entityType, entityId, details, req) =>
   C.audit.insertOne({ userId: s.userId, action, entityType, entityId: entityId || null, details, timestamp: new Date(), ipAddress: req.ip });
 
 // ---------------- scheduling logic ----------------
+// A procedure cannot be scheduled (or moved) to a date/time that has already passed.
+function notInPast(date, start) {
+  const n = nowLocal(), d = dstr(date);
+  if (d < n.date) fail(400, `Cannot schedule on a past date. Today is ${n.date}.`);
+  if (d === n.date && mins(start) < n.minutes) fail(400, `That start time has already passed. The current time is ${fmt(n.minutes)}.`);
+}
 function validateSlot(start, dur, pr) {
   if (!validTime(start)) fail(400, 'Start time must be in HH:mm (24-hour) format.');
   if (!Number.isInteger(dur) || dur < 15 || dur > 720) fail(400, 'Duration must be between 15 and 720 minutes.');
@@ -259,7 +271,7 @@ post('/api/schedules', async (req, res) => {
   if (blank(r.procedureName)) fail(400, 'Procedure name is required.');
   const room = await findRoom(r.roomId), date = pDate(r.date);
   const dur = r.durationMinutes ?? 0, pr = blank(r.priority) ? 'Elective' : r.priority;
-  validateSlot(r.startTime, dur, pr);
+  validateSlot(r.startTime, dur, pr); notInPast(date, r.startTime);
   const team = await buildTeam(r.teamMembers), eq = buildEquipment(r.equipment);
   await checkConflicts(room, date, mins(r.startTime), dur, pr, team, eq, null);
   const n = (await C.sched.countDocuments()) + 1, now = new Date();
@@ -283,6 +295,7 @@ put('/api/schedules/:id', async (req, res) => {
   else {
     const date = r.date ? pDate(r.date) : s.scheduledDate, start = r.startTime || s.startTime, dur = r.durationMinutes ?? s.durationMinutes;
     const pr = blank(r.priority) ? s.priority : r.priority; validateSlot(start, dur, pr);
+    if (dstr(date) !== dstr(s.scheduledDate) || start !== s.startTime) notInPast(date, start);
     const team = r.teamMembers ? await buildTeam(r.teamMembers) : s.teamMembers, eq = r.equipment ? buildEquipment(r.equipment) : s.equipment;
     await checkConflicts(room, date, mins(start), dur, pr, team, eq, s._id);
     Object.assign(s, { roomId: room._id, scheduledDate: date, startTime: start, durationMinutes: dur, priority: pr, teamMembers: team, equipment: eq });

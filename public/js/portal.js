@@ -36,7 +36,7 @@ function editDlg(s,reload){
   const d=$('#dlg');d.innerHTML=`<form id="ef"><h3 style="margin-bottom:4px">${s.scheduleCode} · ${esc(s.patientName||s.patientAlias)}</h3><p class="muted" style="margin-bottom:14px">${esc(s.procedureName)}</p>
   <div class="g2"><div class="full"><label>Action</label><select id="ac"><option value="update">Update details</option><option value="reschedule">Reschedule</option><option value="cancel">Cancel procedure</option><option value="complete">Mark completed</option></select></div>
   <div><label>Room</label><select id="er">${S.rooms.map(r=>`<option value="${r.roomCode}" ${r.roomCode===s.room?'selected':''}>${r.roomCode} (${esc(r.status)})</option>`).join('')}</select></div>
-  <div><label>Date</label><input type="date" id="ed" value="${s.date}"></div><div><label>Start time</label><input type="time" id="es" value="${s.startTime}"></div>
+  <div><label>Date</label><input type="date" id="ed" value="${s.date}" min="${s.date<today()?s.date:today()}"></div><div><label>Start time</label><input type="time" id="es" value="${s.startTime}"></div>
   <div><label>Duration (min)</label><input type="number" id="eu" min="15" max="720" value="${s.durationMinutes}"></div>
   <div><label>Priority</label><select id="ep">${['Elective','Urgent','Emergency'].map(p=>`<option ${p===s.priority?'selected':''}>${p}</option>`).join('')}</select></div>
   <div class="full"><label>Reason (required for cancel)</label><input type="text" id="rs" placeholder="e.g. Patient not fit for surgery"></div></div>
@@ -79,23 +79,31 @@ async function tabPatients(el){
 async function tabNew(el){
   S.patients=await api('/api/patients').catch(()=>S.patients);
   const so=r=>`<option value="">— none —</option>`+S.staff.map(s=>`<option value="${s.id}">${esc(s.fullName)}</option>`).join('');
-  const pick=S.pick;S.pick=null;
+  const pick=S.pick;S.pick=null;const tod=today(),dd=S.date<tod?tod:S.date;
+  const nextQ=()=>{const n=new Date(),m=Math.ceil((n.getHours()*60+n.getMinutes()+1)/15)*15;return m>=1440?'23:59':String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0')};
   el.innerHTML=`<div class="box"><h3>Schedule a procedure</h3><form id="sf" class="g2">
   <div><label>Patient *</label><select name="patientId" id="pp">${S.patients.map(p=>`<option value="${p.id}" ${p.id===pick?'selected':''}>${esc(p.fullName)} · ${esc(p.patientCode)}</option>`).join('')||'<option value="">No patients found</option>'}</select></div>
   <div><label>Procedure *</label><input type="text" name="procedureName" placeholder="Laparoscopic cholecystectomy"></div>
   <div class="full"><label>Diagnosis</label><input type="text" name="diagnosis"></div>
   <div><label>Room *</label><select name="roomId">${S.rooms.map(r=>`<option value="${r.roomCode}">${r.roomCode} – ${esc(r.specialty||'')} (${esc(r.status)})</option>`).join('')}</select></div>
-  <div><label>Date *</label><input type="date" name="date" value="${S.date}"></div><div><label>Start time *</label><input type="time" name="startTime" value="08:00"></div>
+  <div><label>Date *</label><input type="date" name="date" value="${dd}" min="${tod}"></div><div><label>Start time *</label><input type="time" name="startTime" value="${dd===tod?nextQ():'08:00'}"></div>
   <div><label>Duration (minutes) *</label><input type="number" name="durationMinutes" value="90" min="15" max="720"></div><div><label>Priority</label><select name="priority"><option>Elective</option><option>Urgent</option><option>Emergency</option></select></div>
   <div><label>Surgeon</label><select name="m_Surgeon">${so()}</select></div><div><label>Anesthesia staff</label><select name="m_Anesthesiologist">${so()}</select></div><div><label>Nurse</label><select name="m_Nurse">${so()}</select></div>
   <div class="full"><label>Required equipment</label><div class="g2">${S.equip.map((q,i)=>`<label style="font-weight:500"><input type="checkbox" data-eq="${esc(q.name)}"> ${esc(q.name)} <small>(${q.total} available)</small> <input type="number" min="1" max="${q.total}" value="1" style="width:64px;display:inline-block;padding:4px 8px" data-q="${i}"></label>`).join('')}</div></div>
   <div class="full"><button class="btn">Save schedule</button></div></form><div id="sm"></div></div>`;
   const f=$('#sf',el);
+  const nowHM=()=>{const n=new Date();return String(n.getHours()).padStart(2,'0')+':'+String(n.getMinutes()).padStart(2,'0')};
+  const sync=()=>{ // today -> start time cannot be earlier than the current time
+    const isToday=f.date.value===today();f.startTime.min=isToday?nowHM():'';
+    if(isToday&&f.startTime.value&&f.startTime.value<nowHM())f.startTime.value=nextQ()};
+  f.date.onchange=sync;sync();
   f.onsubmit=async e=>{e.preventDefault();const v=Object.fromEntries(new FormData(f));
     const team=['Surgeon','Anesthesiologist','Nurse'].filter(r=>v['m_'+r]).map(r=>({userId:v['m_'+r],role:r}));
     const equipment=$$('[data-eq]',f).filter(c=>c.checked).map(c=>({name:c.dataset.eq,quantity:+c.parentElement.querySelector('[data-q]').value}));
     try{
       if(!v.patientId)throw new Error('Select a patient.');
+      if(!v.date||v.date<today())throw new Error('Cannot schedule on a past date.');
+      if(v.date===today()&&v.startTime<nowHM())throw new Error('That start time has already passed. Pick a later time.');
       const r=await post('/api/schedules',{patientId:v.patientId,procedureName:v.procedureName,diagnosis:v.diagnosis,roomId:v.roomId,date:v.date,startTime:v.startTime,durationMinutes:+v.durationMinutes,priority:v.priority,teamMembers:team,equipment});
       $('#sm',el).innerHTML=`<div class="msg ok">${esc(r.message)} (${r.scheduleId} · ${r.room} · ${r.status})</div><button type="button" class="btn ghost" id="vs" style="margin-top:8px">View on Surgical Schedule</button>`;
       S.date=v.date;toast('Schedule saved');$('#vs',el).onclick=()=>window.openTab('sch')}
